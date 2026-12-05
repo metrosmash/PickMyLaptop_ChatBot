@@ -21,7 +21,7 @@ def search_by_attribute(attribute: str, value: Any, state: Optional[dict] = None
     if attribute not in schema.ALLOWED_COLUMNS:
         return {"error": f"Invalid attribute name: {attribute}"}
 
-    query = f"SELECT * FROM {schema.TABLE_QUOTED} WHERE LOWER(`{attribute}`) LIKE %s LIMIT 10;"
+    query = f'SELECT * FROM {schema.TABLE_QUOTED} WHERE LOWER({schema.quote_ident(attribute)}) LIKE %s LIMIT 10;'
     like_value = f"%{str(value).lower()}%"
     if state is not None:
         state["query_type"] = "use_value"
@@ -33,9 +33,11 @@ def search_specific_laptop(keyword: Any, state: Optional[dict] = None) -> Any:
     Search for a laptop by brand, product description, or processor containing the keyword.
     Example: search_specific_laptop("MacBook")
     """
+    # NOTE: numeric columns must be CAST to TEXT first -- Postgres (unlike MySQL)
+    # has no LIKE operator for double precision / integer.
     query = f"""SELECT * FROM {schema.TABLE_QUOTED}
-    WHERE Brand LIKE %s OR Product_Description LIKE %s OR Processor LIKE %s OR Screen_Size LIKE %s OR RAM LIKE %s OR
-    GPU LIKE %s OR GPU_Type LIKE %s OR Condition1 Like %s LIMIT 10"""
+    WHERE "Brand" LIKE %s OR "Product_Description" LIKE %s OR "Processor" LIKE %s OR CAST("Screen_Size" AS TEXT) LIKE %s OR CAST("RAM" AS TEXT) LIKE %s OR
+    "GPU" LIKE %s OR "GPU_Type" LIKE %s OR "Condition1" LIKE %s LIMIT 10"""
 
     keyword = f"%{keyword}%"
     if state is not None:
@@ -53,7 +55,7 @@ def search_by_range(attribute: str, min_value: int, max_value: int, state: Optio
     if attribute not in schema.ALLOWED_COLUMNS:
         return {"error": f"Invalid attribute name: {attribute}"}
 
-    query = f"SELECT * FROM {schema.TABLE_QUOTED} WHERE {attribute} BETWEEN %s AND %s LIMIT 10;"
+    query = f"SELECT * FROM {schema.TABLE_QUOTED} WHERE {schema.quote_ident(attribute)} BETWEEN %s AND %s LIMIT 10;"
     if state is not None:
         state["query_type"] = "use_range"
     return run_query(query, state, (min_value, max_value))
@@ -84,8 +86,8 @@ def attribute_range_search(
 
     query = f"""
     SELECT * FROM {schema.TABLE_QUOTED}
-    WHERE LOWER(`{attribute}`) LIKE %s
-    AND `{range_column}` BETWEEN %s AND %s
+    WHERE LOWER({schema.quote_ident(attribute)}) LIKE %s
+    AND {schema.quote_ident(range_column)} BETWEEN %s AND %s
     LIMIT 10;
     """
     like_value = f"%{str(value).lower()}%"

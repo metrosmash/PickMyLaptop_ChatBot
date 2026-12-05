@@ -9,7 +9,12 @@ into every tool function in Backend.py) means:
 from __future__ import annotations
 
 TABLE = "laptop_dataset"
-TABLE_QUOTED = f"`{TABLE}`"
+TABLE_QUOTED = f'"{TABLE}"'
+
+
+def quote_ident(name: str) -> str:
+    """Quote an identifier for Postgres (double quotes, escape embedded quotes)."""
+    return '"' + str(name).replace('"', '""') + '"'
 
 ALLOWED_COLUMNS = {
     "id", "Brand", "Product_Description", "Screen_Size", "RAM", "Processor",
@@ -25,18 +30,18 @@ ALLOWED_NUMERIC_COLUMNS = {"Price", "RAM", "SSD", "HDD", "Screen_Size"}
 
 DDL = """
 CREATE TABLE IF NOT EXISTS laptop_dataset (
-  id INT AUTO_INCREMENT PRIMARY KEY,
-  Brand VARCHAR(255),
-  Product_Description TEXT,
-  Screen_Size FLOAT,
-  RAM INT,
-  Processor VARCHAR(255),
-  GPU VARCHAR(255),
-  GPU_Type VARCHAR(255),
-  Resolution VARCHAR(100),
-  Condition1 VARCHAR(255),
-  Price DECIMAL(10,2),
-  SSD INT,
-  HDD INT
+  id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "Brand" VARCHAR(255),
+  "Product_Description" TEXT,
+  "Screen_Size" DOUBLE PRECISION,
+  "RAM" INTEGER,
+  "Processor" VARCHAR(255),
+  "GPU" VARCHAR(255),
+  "GPU_Type" VARCHAR(255),
+  "Resolution" VARCHAR(100),
+  "Condition1" VARCHAR(255),
+  "Price" NUMERIC(10,2),
+  "SSD" INTEGER,
+  "HDD" INTEGER
 );
 """

@@ -13,6 +13,7 @@ from langchain_core.messages.ai import AIMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 # for the tools
 from pydantic import BaseModel, Field
+from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.tools import tool
 
 # Provider-agnostic database layer (see database/ for the implementation).
@@ -45,7 +46,7 @@ Welcome_msg = "Hello, What can i do for you"  # just for now i will change it la
 
 def encode_extras(obj):
     """
-    mysql database outputs Decimal for the price figures and json cant serialize them 
+    Postgres NUMERIC (Price) comes back as Decimal and json cant serialize them 
     so this function changes those values to floats when json finds a decimal type value
     """
     if isinstance(obj, Decimal):
@@ -225,9 +226,14 @@ class BasicToolNode():
         else:
             raise ValueError("No message found in input")
 
-        # Ensure the list exists
-        if "tool_context" not in inputs:
-            inputs["tool_context"] = []
+        # Structured records for the system-prompt context (rebuilt fresh so we
+        # never mutate the incoming state in place).
+        tool_context = list(inputs.get("tool_context") or [])
+        # Proper ToolMessage turns for the model history. Gemini (unlike some
+        # providers) rejects a request whose last turn is a model turn with
+        # tool_calls and no tool responses after it, so every tool call MUST
+        # produce one of these.
+        tool_messages: list = []
 
         for tool_call in message.tool_calls:
             tool_name = tool_call["name"]
@@ -235,15 +241,19 @@ class BasicToolNode():
             tool_result = self.tools_by_name[tool_name].invoke(tool_args)
 
             # ✅ Store a structured record
-            inputs["tool_context"].append({
+            tool_context.append({
                 "tool": tool_name,
                 "args": tool_args,
                 "result": tool_result
             })
+            tool_messages.append(ToolMessage(
+                content=json.dumps(tool_result, indent=2, default=encode_extras),
+                tool_call_id=tool_call["id"],
+                name=tool_name,
+            ))
 
         # Run EVERY tool call in the message, not just the first one.
-        # (The old code returned inside the loop, silently dropping parallel calls.)
-        return inputs
+        return {"messages": tool_messages, "tool_context": tool_context}
 
 
 def route_tools(
@@ -293,7 +303,9 @@ def chatbot_with_welcome_msg(state: ChatState) -> ChatState:
         system_prompt += context_summary
 
     if state["messages"]:
-        new_output = llm_with_tools.invoke([system_prompt] + state["messages"])
+        new_output = llm_with_tools.invoke(
+            [SystemMessage(content=system_prompt)] + state["messages"]
+        )
     else:
         new_output = AIMessage(content=Welcome_msg)
 
