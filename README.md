@@ -1,52 +1,57 @@
 # PickMyLaptop_ChatBot
 
-An AI-powered Laptop Advisor that helps you choose the perfect laptop tailored to your needs with web3 capabilities.
+An AI-powered Laptop Advisor that helps you choose the perfect laptop tailored to your needs.
 
 
 ## Table of contents
-- Overview
-- Features
-- Repository structure
-- Requirements
-- Setup & Configuration
-- Database
-- Running locally
-- How it works (architecture)
-- Available tools / agent capabilities
-- Examples (user prompts)
-- Troubleshooting
-- Contributing
-- License & credits
+- [Overview](#overview)
+- [Features](#features)
+- [Repository structure](#repository-structure)
+- [Requirements](#requirements)
+- [Setup & Configuration](#setup--configuration)
+- [Database](#database)
+- [Running locally](#running-locally)
+- [How it works (architecture)](#how-it-works-architecture)
+- [Available tools / agent capabilities](#available-tools--agent-capabilities)
+- [Examples (user prompts)](#examples-user-prompts)
+- [Troubleshooting](#troubleshooting)
+- [Contributing](#contributing)
+- [License & credits](#license--credits)
 
 
 ## Overview
-PickMyLaptop_ChatBot is a Python-based conversational assistant that recommends laptops based on user requirements. It uses a large language model (Google Gemini via the langchain adapter) with tool integrations to query a MySQL laptop dataset and return curated results. The repository includes a Streamlit UI for interaction and an agent backend that runs search tools against a `laptop_dataset` database.
+PickMyLaptop_ChatBot is a Python-based conversational assistant that recommends laptops based on user requirements. It uses Google Gemini (via the LangChain adapter) with tool-calling to query a **Neon Postgres** laptop dataset and return curated results. The repository includes a Streamlit UI and an agent backend (LangGraph state graph) that runs structured search tools against the `laptop_dataset` table.
 
 
 ## Features
 - Natural-language chat interface (Streamlit UI)
-- LLM-driven assistant (Google Gemini via langchain/google genai integration)
-- Database-backed recommendations (MySQL)
-- Tool-enabled agent to run structured searches (attribute, keyword, range, combined)
-- Context-aware tool result summarization to the LLM
-- Modular code: backend agent, frontend UI, prompt file
+- LLM-driven assistant (Google Gemini 3.5 via `langchain-google-genai` 4.x)
+- Database-backed recommendations (Neon Postgres, 2,952 laptops seeded from CSV)
+- Tool-enabled agent for structured searches (attribute, keyword, range, combined)
+- Tool results returned as proper `ToolMessage` turns and summarised by the LLM
+- Provider-agnostic DB layer: switching databases is a config change, not a code change
+- Modular code: backend agent, frontend UI, `database/` package, prompt file
 
 
 ## Repository structure
-- Backend.py — Agent, tools, DB connection logic, and state graph
+- Backend.py — Agent, LangChain tools, and LangGraph state graph
 - streamlit_app.py — Streamlit application (UI entry point)
-- frontend.py — Additional UI/utility code (if used by app)
+- frontend.py — Landing-page UI section rendered by the app
 - bot_prompt.txt — System prompt used to configure assistant behavior
 - requirements.txt — Python dependencies
-- Data/ — folder for dataset(s) or supporting files (may be empty)
+- database/ — DB layer: `config.py` (settings), `db.py` (pooled connections + `run_query`), `repository.py` (the four search queries), `schema.py` (table/column allow-list + DDL), `seed.py` (CSV loader), `exceptions.py`
+- database/certs/ — Legacy CA bundle from the previous MySQL provider (kept for reference; Neon needs no CA file)
+- Data/laptop_dataset.csv — Canonical dataset (2,952 rows) used to seed the database
+- .env.example — Documented config template (`DATABASE_URL`, `DB_*` settings)
 - LICENSE — project license
 - README.md — this file
 
 
 ## Requirements
-- Python 3.9+ (3.10+ recommended)
-- MySQL-accessible database (the code points to db4free.net by default)
-- Internet access for LLM API (Google Generative AI / Gemini)
+- Python 3.10+ (3.12 used in development)
+- A Neon Postgres database (see [Database](#database)), reachable via `DATABASE_URL`
+- Internet access for the LLM API (Google Generative AI / Gemini)
+- A Gemini API key (`API_key`)
 
 Install dependencies:
 
@@ -62,61 +67,67 @@ pip install -r requirements.txt
 
 2. Create a virtual environment and install requirements:
 
-   python -m venv .venv
-   source .venv/bin/activate  # on Windows: .venv\Scripts\activate
+   python -m venv chatbot_env
+   source chatbot_env/bin/activate  # on Windows: chatbot_env\Scripts\activate
    pip install -r requirements.txt
 
-3. Configure secrets used by the app
+3. Configure the database (pick one):
 
-   The backend reads secrets via streamlit.secrets in Backend.py. Provide the following keys:
+   Option A — single connection string (recommended):
+   Copy the **direct** (non-pooled) URI from Neon Console → Connect for
+   migrations/seeding, and the **pooled** (`-pooler`) URI for running the app:
 
-   - DB_username — MySQL username
-   - DB_password — MySQL password
-   - API_key — Google API / Gemini key used by the LangChain adapter
+   DATABASE_URL=postgresql://<user>:<password>@<endpoint>.neon.tech/neondb?sslmode=require
 
-   Option A — Streamlit secrets file:
-   Create `.streamlit/secrets.toml` with:
+   Option B — individual settings (`DB_host`, `DB_port`, `DB_name`,
+   `DB_username`, `DB_password`, `DB_sslmode`, `DB_timeout`, `DB_table`).
+   See `.env.example` for the full list.
 
-   DB_username = "your_db_username"
-   DB_password = "your_db_password"
+   Settings resolve in this order: `DATABASE_URL` → env vars → `.env` file →
+   Streamlit secrets → code defaults (`localhost:5432 / neondb`).
+
+4. Configure secrets used by the app:
+
+   - `API_key` — Google/Gemini API key (read via `st.secrets` in Backend.py)
+   - Database credentials — preferably just `DATABASE_URL` (same key works in
+     `.env`, environment, or `.streamlit/secrets.toml`)
+
+   Example `.streamlit/secrets.toml`:
+
    API_key = "your_google_api_key"
+   DATABASE_URL = "postgresql://<user>:<password>@<endpoint>.neon.tech/neondb?sslmode=require"
 
-   Option B — Environment variables:
-   You can also export GOOGLE_API_KEY manually; Backend.py sets it from st.secrets at runtime.
+5. Create the table and load the data:
 
-4. Database connection parameters
+   python -m database.seed             # create + insert (refuses if not empty)
+   python -m database.seed --force     # truncate (RESTART IDENTITY) and reload
 
-   Backend.py uses:
-   - host: db4free.net
-   - database: metro_laptop
-
-   If you use your own MySQL host, update the connection details inside Backend.py or make them configurable.
+   Expected: `Table now has 2952 rows`.
 
 
 ## Database
 
-The agent queries a table named `laptop_dataset`. Columns referenced in code include:
-- id, Brand, Product_Description, Screen_Size, RAM, Processor, GPU, GPU_Type, Resolution, Condition1, Price, SSD, HDD
-
-Example (simplified) CREATE TABLE statement:
+- Provider: **Neon Postgres** (project `my-first-project`, database `neondb`)
+- Table: `laptop_dataset`, seeded from `Data/laptop_dataset.csv` (2,952 rows)
+- Columns: id, Brand, Product_Description, Screen_Size, RAM, Processor, GPU, GPU_Type, Resolution, Condition1, Price, SSD, HDD
+- All SQL lives in `database/repository.py`; every query uses `%s` parameters and column names are validated against the allow-list in `database/schema.py`, so the LLM can never inject SQL — it only picks tools and fills arguments.
+- Postgres DDL (see `database/schema.py` for the canonical version):
 
 CREATE TABLE laptop_dataset (
-  id INT PRIMARY KEY AUTO_INCREMENT,
-  Brand VARCHAR(255),
-  Product_Description TEXT,
-  Screen_Size FLOAT,
-  RAM INT,
-  Processor VARCHAR(255),
-  GPU VARCHAR(255),
-  GPU_Type VARCHAR(255),
-  Resolution VARCHAR(100),
-  Condition1 VARCHAR(100),
-  Price DECIMAL(10,2),
-  SSD INT,
-  HDD INT
+  id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "Brand" VARCHAR(255),
+  "Product_Description" TEXT,
+  "Screen_Size" DOUBLE PRECISION,
+  "RAM" INTEGER,
+  "Processor" VARCHAR(255),
+  "GPU" VARCHAR(255),
+  "GPU_Type" VARCHAR(255),
+  "Resolution" VARCHAR(100),
+  "Condition1" VARCHAR(255),
+  "Price" NUMERIC(10,2),
+  "SSD" INTEGER,
+  "HDD" INTEGER
 );
-
-Adjust types to match your data and import rows from CSV as needed.
 
 
 ## Running locally
@@ -130,12 +141,13 @@ Open the provided local URL (usually http://localhost:8501).
 
 ## How it works (architecture)
 
-- The LLM (Google Gemini via langchain adapter) drives conversation and can emit structured "tool calls".
-- Backend.py defines typed tools that run parameterized SQL queries against the MySQL dataset.
-- A state graph (langgraph) composes a chatbot node and a tool node:
-  - chatbot node: runs the LLM, injects system prompt from bot_prompt.txt, and includes any tool results into the prompt context
-  - tool node: runs the requested DB queries and appends tool results into state.tool_context
-- The Streamlit UI calls functions exposed by the compiled graph to initialize state and handle messages.
+- The LLM (Gemini 3.5 via `langchain-google-genai` 4.x) drives the conversation and emits structured tool calls.
+- Backend.py defines typed LangChain tools that delegate to `database/repository.py`, which runs parameterized SQL through the pooled `run_query()` in `database/db.py` (psycopg2 `SimpleConnectionPool`, max 5 connections).
+- A LangGraph state graph composes a chatbot node and a tool node:
+  - chatbot node: runs the LLM with the system prompt from bot_prompt.txt plus any accumulated tool results; sends the prompt as a `SystemMessage`
+  - tool node: runs the requested DB queries, appends one `ToolMessage` per call (required by Gemini — a turn may not end on a model tool-call), and records structured entries in `state.tool_context`
+  - `route_tools` sends the graph to the tool node when the last AI message has tool calls, and both nodes loop until the model answers directly
+- `streamlit_app.py` appends the user message, invokes the graph with the carried-over session state, and renders the final AI turn (content blocks are flattened to text for display).
 
 
 ## Available tools / agent capabilities
@@ -143,7 +155,7 @@ Open the provided local URL (usually http://localhost:8501).
 - Attribute search (attribute, value)
   - Example: find laptops where Brand ~ "Dell"
 - Specific search (keyword)
-  - Example: search across Brand, Product_Description, Processor for "MacBook"
+  - Example: search across Brand, Product_Description, Processor, Screen_Size, RAM, GPU, GPU_Type, Condition1 for "MacBook" (numeric columns are CAST to TEXT for Postgres `LIKE`)
 - Range search (attribute, min_value, max_value)
   - Example: Price BETWEEN 500 AND 1000
 - Attribute + Range (attribute, value, range_column, min_value, max_value)
@@ -168,9 +180,11 @@ The assistant will parse intent, call the appropriate tool(s), and present struc
 ## Troubleshooting
 
 - Missing/invalid API key: verify `API_key` is set and valid for the Google Generative API.
-- DB connection failures: check DB credentials, host reachability, and that the `metro_laptop` database and `laptop_dataset` table exist.
-- LangGraph/LangChain compatibility: ensure versions in requirements.txt are installed; some LLM adapters require particular versions.
-- Streamlit secrets vs. env vars: Backend.py expects `st.secrets["DB_username"]`, `st.secrets["DB_password"]`, `st.secrets["API_key"]`. If you use environment variables directly, ensure they are set before running the app.
+- DB connection failures: check `DATABASE_URL` (or `DB_*` settings), network reachability, and that the `laptop_dataset` table exists (`python -m database.seed` to create/load it). With Neon, keep `sslmode=require` and do **not** point `DB_sslrootcert` at the legacy Aiven CA in `database/certs/`.
+- `400 ... ending with a model turn` / `thought_signature` errors from Gemini: these come from malformed tool history or a pre-4.x `langchain-google-genai`; the pinned versions in requirements.txt already handle both.
+- `operator does not exist: ... LIKE`: a query is running `LIKE` on a numeric column — cast it (`CAST("col" AS TEXT)`), as done in `search_specific_laptop`.
+- LangGraph/LangChain compatibility: install exactly what requirements.txt pins (core 1.x / graph 1.x / google-genai 4.x move together).
+- Streamlit secrets vs. env vars: Backend.py reads `st.secrets["API_key"]`; `database/config.py` additionally honours env vars, `.env`, and Streamlit secrets for all `DB_*` / `DATABASE_URL` settings.
 
 
 ## Contributing
@@ -182,4 +196,3 @@ The assistant will parse intent, call the appropriate tool(s), and present struc
 
 ## License & credits
 See the LICENSE file in the repository for licensing details.
-
