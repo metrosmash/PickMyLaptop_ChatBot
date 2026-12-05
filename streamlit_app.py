@@ -11,6 +11,26 @@ from database import health_check
 from database.exceptions import DatabaseConnectionError
 
 
+def _display_text(content) -> str:
+    """Extract plain text for the chat UI.
+
+    langchain-core 1.x returns message content as a list of content blocks
+    (e.g. [{'type': 'text', 'text': '...'}]); older versions return a plain
+    string. Normalise both to text so the UI never shows a raw Python list.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+        ]
+        if parts:
+            return "\n".join(parts)
+    return str(content)
+
+
 # Streamlit UI
 streamlit_ui()
 
@@ -46,7 +66,7 @@ for msg in st.session_state.agent_state["messages"]:
 
     role = "user" if isinstance(msg, HumanMessage) else "assistant"
     with st.chat_message(role):
-        st.markdown(msg.content)
+        st.markdown(_display_text(msg.content))
 
 
 # Input box
@@ -68,7 +88,7 @@ if user_input := st.chat_input("What laptop do you wish to get...."):
     st.session_state.agent_state.update(result)
 
     # Get the latest AI response
-    ai_response = st.session_state.agent_state["messages"][-1].content
+    ai_response = _display_text(st.session_state.agent_state["messages"][-1].content)
 
     # Display it
     with st.chat_message("assistant"):

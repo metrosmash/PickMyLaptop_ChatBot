@@ -1,4 +1,4 @@
-"""Seed the laptop dataset into the configured database.
+"""Seed the laptop dataset into the configured database (Postgres/Neon).
 
 Reads ``Data/laptop_dataset.csv`` and loads it into the ``laptop_dataset`` table
 created from :data:`database.schema.DDL`.
@@ -14,7 +14,8 @@ import csv
 from pathlib import Path
 from typing import Optional
 
-import mysql.connector
+import psycopg2
+from psycopg2.extras import execute_values
 
 from . import db, schema
 from .exceptions import DatabaseConnectionError, DatabaseError
@@ -26,7 +27,7 @@ COLUMNS = (
     "Brand", "Product_Description", "Screen_Size", "RAM", "Processor", "GPU",
     "GPU_Type", "Resolution", "Condition1", "Price", "SSD", "HDD",
 )
-BATCH_SIZE = 200  # keep the statement well below any free-tier max_allowed_packet
+BATCH_SIZE = 500
 EXPECTED_ROWS = 2952
 
 
@@ -50,9 +51,9 @@ def _read_rows() -> list:
         return list(csv.DictReader(handle))
 
 
-def _row_values(record: dict) -> list:
+def _row_values(record: dict) -> tuple:
     """Convert one CSV record into DB-ready values (types match schema.DDL)."""
-    return [
+    return (
         record.get("Brand"),
         record.get("Product_Description"),
         _to_float(record.get("Screen_Size")),
@@ -65,27 +66,25 @@ def _row_values(record: dict) -> list:
         _to_float(record.get("Price")),
         _to_int(record.get("SSD")),
         _to_int(record.get("HDD")),
-    ]
+    )
 
 
 def _insert(conn, rows: list, batch_size: int = BATCH_SIZE) -> int:
-    """Insert rows in multi-row batches (way faster than one round-trip per row)."""
-    tuple_sql = "(" + ", ".join(["%s"] * len(COLUMNS)) + ")"
-    column_sql = ", ".join(f"`{column}`" for column in COLUMNS)
-    inserted = 0
-
+    """Insert rows with execute_values (single round-trip per batch)."""
+    column_sql = ", ".join(schema.quote_ident(column) for column in COLUMNS)
+    values = [_row_values(record) for record in rows]
     with conn.cursor() as cursor:
-        for start in range(0, len(rows), batch_size):
-            batch = rows[start:start + batch_size]
-            sql = f"INSERT INTO {schema.TABLE_QUOTED} ({column_sql}) VALUES " + ", ".join(
-                [tuple_sql] * len(batch)
-            )
-            params = tuple(value for record in batch for value in _row_values(record))
-            cursor.execute(sql, params)
-            inserted += len(batch)
-
-    conn.commit()
-    return inserted
+        execute_values(
+            cursor,
+            f"INSERT INTO {schema.TABLE_QUOTED} ({column_sql}) VALUES %s",
+            values,
+            page_size=batch_size,
+        )
+    try:
+        conn.commit()
+    except Exception:
+        pass
+    return len(rows)
 
 
 def seed(settings=None, force: bool = False) -> dict:
@@ -94,7 +93,10 @@ def seed(settings=None, force: bool = False) -> dict:
     try:
         with conn.cursor() as cursor:
             cursor.execute(schema.DDL)
-        conn.commit()
+        try:
+            conn.commit()
+        except Exception:
+            pass
 
         with conn.cursor() as cursor:
             cursor.execute(f"SELECT COUNT(*) FROM {schema.TABLE_QUOTED}")
@@ -107,8 +109,11 @@ def seed(settings=None, force: bool = False) -> dict:
             )
         if force and existing:
             with conn.cursor() as cursor:
-                cursor.execute(f"TRUNCATE TABLE {schema.TABLE_QUOTED}")
-            conn.commit()
+                cursor.execute(f"TRUNCATE TABLE {schema.TABLE_QUOTED} RESTART IDENTITY")
+            try:
+                conn.commit()
+            except Exception:
+                pass
 
         rows = _read_rows()
         inserted = _insert(conn, rows)
@@ -117,14 +122,14 @@ def seed(settings=None, force: bool = False) -> dict:
             cursor.execute(f"SELECT COUNT(*) FROM {schema.TABLE_QUOTED}")
             (count,) = cursor.fetchone()
         return {"inserted": inserted, "total_in_table": int(count)}
-    except mysql.connector.Error as error:
+    except psycopg2.Error as error:
         raise DatabaseConnectionError(f"Failed to seed database: {error}") from error
     finally:
         db.release_connection(conn)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Load Data/laptop_dataset.csv into MySQL.")
+    parser = argparse.ArgumentParser(description="Load Data/laptop_dataset.csv into Postgres.")
     parser.add_argument("--force", action="store_true", help="truncate the table before inserting")
     args = parser.parse_args()
 

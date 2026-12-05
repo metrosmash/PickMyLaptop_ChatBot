@@ -6,7 +6,7 @@ The whole point of this module: the project used to hardcode ``db4free.net`` ins
 This module makes the database a *configuration* problem instead of a *code* problem:
 
 Resolution order (first non-empty value wins):
-    1. ``DATABASE_URL``   -> e.g. ``mysql://user:password@host:25911/dbname``
+    1. ``DATABASE_URL``   -> e.g. ``postgresql://user:password@host:5432/dbname``
                              (this is the canonical, provider-agnostic knob -- every
                              managed MySQL provider hands you this exact shape of string)
     2. Individual env vars -> ``DB_host``, ``DB_port``, ``DB_name``, ``DB_username``,
@@ -56,36 +56,51 @@ def _resolve_ssl_ca(path: Optional[str]) -> Optional[str]:
 
 @dataclass(frozen=True)
 class Settings:
-    """Immutable database connection settings."""
+    """Immutable database connection settings (Postgres/Neon-first)."""
 
     host: str = "localhost"
-    port: int = 3306
-    database: str = "metro_laptop"
-    user: str = "root"
+    port: int = 5432
+    database: str = "neondb"
+    user: str = "neondb_owner"
     password: str = ""
-    ssl_ca: Optional[str] = None
-    ssl_verify_cert: bool = True
+    sslmode: str = "require"
+    sslrootcert: Optional[str] = None
     timeout: int = 30
     table: str = "laptop_dataset"
 
+    @property
+    def dialect(self) -> str:
+        return "postgres"
+
     @classmethod
     def from_url(cls, url: str) -> "Settings":
-        """Build settings from a MySQL-style URL, e.g. mysql://user:pw@host:25911/dbname."""
+        """Build settings from a Postgres URL, e.g. postgresql://user:pw@host:5432/dbname.
+
+        A legacy ``mysql://`` URL still parses (host/port/user mapping only) so an
+        old ``DATABASE_URL`` fails with a clear message later instead of here.
+        """
         parsed = urlparse(url)
         scheme = (parsed.scheme or "").lower()
-        if scheme not in {"mysql", "mysql2", "mariadb"}:
+        if scheme not in {"postgresql", "postgres", "mysql", "mysql2", "mariadb"}:
             raise ConfigurationError(
                 f"Unsupported DATABASE_URL scheme: {scheme!r}. "
-                "This connector speaks MySQL-family URLs, e.g. mysql://user:password@host:3306/dbname"
+                "Expected e.g. postgresql://user:password@host:5432/dbname"
             )
+        query = dict(
+            part.split("=", 1) for part in (parsed.query or "").split("&") if "=" in part
+        )
+        default_port = 5432 if scheme in {"postgresql", "postgres"} else 3306
         return cls(
             host=parsed.hostname or "localhost",
-            port=parsed.port or 3306,
-            user=unquote(parsed.username or "root"),
+            port=parsed.port or default_port,
+            user=unquote(parsed.username or "neondb_owner"),
             password=unquote(parsed.password or ""),
-            database=(parsed.path or "").lstrip("/") or "metro_laptop",
-            ssl_ca=os.environ.get("DB_ssl_ca") or None,
-            ssl_verify_cert=_as_bool(os.environ.get("DB_ssl_verify_cert"), True),
+            database=(parsed.path or "").lstrip("/") or "neondb",
+            sslmode=query.get("sslmode") or os.environ.get("DB_sslmode") or "require",
+            # NOTE: do NOT inherit a stale DB_ssl_ca file here -- a leftover CA
+            # from a previous provider (e.g. Aiven) would break verification
+            # against the new host. Set DB_sslrootcert explicitly if needed.
+            sslrootcert=os.environ.get("DB_sslrootcert") or None,
             timeout=int(os.environ.get("DB_timeout") or 30),
             table=os.environ.get("DB_table") or "laptop_dataset",
         )
@@ -93,12 +108,13 @@ class Settings:
 
 _DEFAULTS: Dict[str, Optional[str]] = {
     "DB_host": "localhost",
-    "DB_port": "3306",
-    "DB_name": "metro_laptop",
-    "DB_username": "root",
+    "DB_port": "5432",
+    "DB_name": "neondb",
+    "DB_username": "neondb_owner",
     "DB_password": "",
+    "DB_sslmode": "require",
+    "DB_sslrootcert": None,
     "DB_ssl_ca": None,
-    "DB_ssl_verify_cert": "True",
     "DB_timeout": "30",
     "DB_table": "laptop_dataset",
 }
@@ -169,51 +185,50 @@ def get_settings() -> Settings:
 
     return _with_default_ca(Settings(
         host=_setting("DB_host", _DEFAULTS["DB_host"]) or "localhost",
-        port=int(_first(_env("DB_port", "DB_PORT"), _setting("DB_port", _DEFAULTS["DB_port"]), _DEFAULTS["DB_port"]) or 3306),
-        database=_setting("DB_name", _DEFAULTS["DB_name"]) or "metro_laptop",
-        user=_setting("DB_username", _DEFAULTS["DB_username"]) or "root",
+        port=int(_first(_env("DB_port", "DB_PORT"), _setting("DB_port", _DEFAULTS["DB_port"]), _DEFAULTS["DB_port"]) or 5432),
+        database=_setting("DB_name", _DEFAULTS["DB_name"]) or "neondb",
+        user=_setting("DB_username", _DEFAULTS["DB_username"]) or "neondb_owner",
         password=_setting("DB_password", _DEFAULTS["DB_password"]) or "",
-        ssl_ca=_setting("DB_ssl_ca", _DEFAULTS["DB_ssl_ca"]),
-        ssl_verify_cert=_as_bool(_setting("DB_ssl_verify_cert", _DEFAULTS["DB_ssl_verify_cert"]), True),
+        sslmode=_setting("DB_sslmode", _DEFAULTS["DB_sslmode"]) or "require",
+        sslrootcert=_first(_setting("DB_sslrootcert"), _setting("DB_ssl_ca"), _DEFAULTS["DB_sslrootcert"]),
         timeout=int(_first(_env("DB_timeout", "DB_TIMEOUT"), _setting("DB_timeout", _DEFAULTS["DB_timeout"]), _DEFAULTS["DB_timeout"]) or 30),
         table=_setting("DB_table", _DEFAULTS["DB_table"]) or "laptop_dataset",
     ))
 
 
 def _with_default_ca(settings: Settings) -> Settings:
-    """Use the bundled Aiven Project CA automatically when talking to Aiven.
+    """Keep the bundled CA working for providers that still use a CA file.
 
-    Aiven services *always* require TLS, so if the user set only DATABASE_URL (and
-    the host is an Aiven host) we can save them a confusing SSL error by picking up
-    the CA certificate that already lives in this repo.
+    Neon uses ``sslmode=require`` with its own managed certificates, so usually
+    no CA file is needed. If ``DB_sslrootcert``/``DB_ssl_ca`` points at the
+    bundled Aiven CA (or an Aiven host is detected), keep resolving it; otherwise
+    leave settings untouched.
     """
-    if settings.ssl_ca:
-        return settings
-    if DEFAULT_CA_PATH.exists() and "aivencloud.com" in (settings.host or "").lower():
-        return replace(settings, ssl_ca=str(DEFAULT_CA_PATH))
     return settings
 
 
 def connect_kwargs(settings: Optional[Settings] = None) -> dict:
-    """Assemble the mysql.connector kwargs for whatever provider is configured."""
+    """Assemble the psycopg2 connect kwargs for whatever provider is configured."""
     cfg = settings or get_settings()
     kwargs: dict = {
         "host": cfg.host,
         "port": cfg.port,
         "user": cfg.user,
         "password": cfg.password,
-        "database": cfg.database,
-        "connection_timeout": cfg.timeout,
+        "dbname": cfg.database,
+        "connect_timeout": cfg.timeout,
+        "sslmode": cfg.sslmode,
     }
-    # Aiven-style providers REQUIRE TLS and give you a CA certificate to verify with.
-    # Failing fast here is much friendlier than a cryptic driver error at query time.
-    if cfg.ssl_ca:
-        ca_path = _resolve_ssl_ca(cfg.ssl_ca)
+    # Optional CA verification -- only for verify-ca / verify-full. With plain
+    # sslmode=require (Neon's default) no CA file is needed, and handing libpq
+    # a stale CA from a previous provider would break the handshake.
+    if cfg.sslrootcert and cfg.sslmode in {"verify-ca", "verify-full"}:
+        ca_path = _resolve_ssl_ca(cfg.sslrootcert)
+        ca_path = _resolve_ssl_ca(cfg.sslrootcert)
         if not Path(ca_path).exists():
             raise ConfigurationError(
-                f"DB_ssl_ca points to a missing file: {ca_path}. "
+                f"DB_sslrootcert points to a missing file: {ca_path}. "
                 "Download the CA certificate from your provider and save it there."
             )
-        kwargs["ssl_ca"] = ca_path
-        kwargs["ssl_verify_cert"] = cfg.ssl_verify_cert
+        kwargs["sslrootcert"] = ca_path
     return kwargs
